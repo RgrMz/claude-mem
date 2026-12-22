@@ -18,6 +18,7 @@ import {
 	parseCanonicalOperation,
 	type CanonicalWireOp,
 } from "../../sync-api/src/canonical-content";
+import { FolderMedia } from "./media";
 
 const MAX_BODY_BYTES = 8_000_000;
 const MAX_OPS = 500;
@@ -45,8 +46,10 @@ export class FolderHub {
 	private turn: Promise<unknown> = Promise.resolve();
 	/** Batches that could not be read yet, for status: usually still downloading. */
 	waiting: string[] = [];
+	private readonly media: FolderMedia;
 
 	constructor(private readonly options: FolderHubOptions) {
+		this.media = new FolderMedia(options.folder);
 		mkdirSync(join(options.folder, "ops"), { recursive: true });
 		mkdirSync(dirname(options.statePath), { recursive: true });
 		this.db = new Database(options.statePath, { create: true });
@@ -198,8 +201,15 @@ export class FolderHub {
 	async handle(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 		if (url.pathname === "/health") return json(200, { ok: true });
-		if (!timingSafeEqual(digest(request.headers.get("Authorization") ?? ""), digest(`Bearer ${this.options.token}`))
-			|| request.headers.get("X-User-Id") !== this.options.userId) return json(401, { code: "invalid_token", error: "invalid token" });
+		const authorized = timingSafeEqual(digest(request.headers.get("Authorization") ?? ""), digest(`Bearer ${this.options.token}`));
+		// The media client sends only the token, without user or device headers.
+		if (authorized && this.media.matches(url.pathname)) {
+			try { return await this.media.handle(request, url.pathname); } catch (error) {
+				console.error("folder-hub media:", error);
+				return json(503, { error: "storage_unavailable" });
+			}
+		}
+		if (!authorized || request.headers.get("X-User-Id") !== this.options.userId) return json(401, { code: "invalid_token", error: "invalid token" });
 		const device = request.headers.get("X-Device-Id") ?? "";
 		if (!DEVICE.test(device)) return json(400, { error: "missing or invalid X-Device-Id header" });
 		try {
@@ -233,15 +243,8 @@ export class FolderHub {
 	serve() { return Bun.serve({ hostname: "127.0.0.1", port: this.options.port ?? 0, idleTimeout: 120, fetch: (request) => this.handle(request) }); }
 }
 
+// Usage: hub.js <config.json>, written by install.ts with the FolderHubOptions fields.
 if (import.meta.main) {
-	const need = (name: string): string => {
-		const value = process.env[name]?.trim();
-		if (!value) throw new Error(`${name} is required`);
-		return value;
-	};
-	const server = new FolderHub({
-		folder: need("FOLDER_HUB_DIR"), statePath: need("FOLDER_HUB_STATE"), userId: need("FOLDER_HUB_USER"),
-		token: need("FOLDER_HUB_TOKEN"), port: Number(process.env.FOLDER_HUB_PORT ?? 37900),
-	}).serve();
+	const server = new FolderHub(JSON.parse(readFileSync(process.argv[2]!, "utf8")) as FolderHubOptions).serve();
 	console.log(`folder-hub ready on ${server.url}`);
 }
